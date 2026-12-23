@@ -1,0 +1,16 @@
+[project]
+name = "skills"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "GitChuppy", email = "95688524+GitChuppy@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+skills = "skills:main"
+
+[tool.uv]
+package = false
