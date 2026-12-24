@@ -45,7 +45,9 @@ Describes the encoding style of the _state identifier_. The _state identifier_ i
 
 The following structures and _POUs_ will be needed.
 - `FB` named appropriately, in accordance with [[#Naming conventions]]
-- `ENUM` named `enum<FB.name>`
+- `ENUM` named after its owning `FB`; apply the prefix/casing from
+  [[#Naming conventions]] for the target vendor (there is no universal
+  `enum` prefix)
 
 ---
 ## Naming conventions
@@ -54,10 +56,23 @@ The following structures and _POUs_ will be needed.
 
 See [`./PLCopen/namingConventions.md`](./PLCopen/namingConventions.md)
 
+Check with the read-only linter: `python3 PLCopen/lint.py <file.st>` — reports
+violations of this document to stdout (and optionally `--log FILE`); never
+modifies the source. See `--list-rules` for the rule table.
+
 ### Beckhoff
 
 See [`./Beckhoff/namingConventions.md`](./Beckhoff/namingConventions.md)
 
+Check with the read-only linter: `python3 Beckhoff/lint.py <file.st>` — reports
+violations of this document to stdout (and optionally `--log FILE`); never
+modifies the source. See `--list-rules` for the rule table.
+
 ### Siemens
 
 See [`./Siemens/namingConventions.md`](./Siemens/namingConventions.md)
+
+Check with the read-only linter: `python3 Siemens/lint.py <file.st>` — reports
+violations of this document to stdout (and optionally `--log FILE`); never
+modifies the source. See `--list-rules` for the rule table. Note: the Siemens
+rules are provisional and will be adjusted at a later date.
