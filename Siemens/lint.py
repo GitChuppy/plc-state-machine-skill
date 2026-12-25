@@ -10,21 +10,41 @@ NOTE: provisional implementation - rules will be adjusted at a later date.
 
 Rules
 -----
-SI005 error    NF005 object identifiers (FUNCTION_BLOCK/FUNCTION/PROGRAM/
+Every finding carries the rule ID of its heading in ./namingConventions.md
+(NFxxx), so findings map 1:1 onto the documented rules:
+
+NF005 error    object identifiers (FUNCTION_BLOCK/FUNCTION/PROGRAM/
                CLASS/DATA_BLOCK) are UpperCamelCase; underscores sparingly
                (max three)
-SI006 error    NF006 code elements are lowerCamelCase without '_' separators
-SI007 error    NF007 prefixes: formal params unprefixed; VAR_TEMP -> temp;
+NF006 error    code elements are lowerCamelCase without '_' separators
+NF007 error    prefixes: formal params unprefixed; VAR_TEMP -> temp;
                static -> stat/ext; instances -> inst/Inst; PLC data types
                -> type ('unpub' not enforced - invisible in raw ST)
-SI008 error    NF008 constants are UPPER_CASE
-SI009 error    NF009 identifiers use only [A-Za-z_][A-Za-z0-9_]*
-SI010 warning  NF010 identifier length <= --max-length (default 24)
-SI012 error    NF012 hex initializations match type width (WORD=4, etc.)
-SI014 warning  NF014 formatting: whitespace around operators; no statement
+NF008 error    constants are UPPER_CASE
+NF009 error    identifiers use only [A-Za-z_][A-Za-z0-9_]*
+NF010 warning  identifier length <= --max-length (default 24)
+NF012 error    hex initializations match type width (WORD=4, etc.)
+NF014 warning  formatting: whitespace around operators; no statement
                on the same line after THEN/ELSE (--no-formatting disables)
 
 Not implemented (documented gaps): NF011 (subjective), NF014-1/-3/-5/-6.
+
+Output format
+-------------
+Each violation is printed as the offending source line, a caret underline at
+the error position, a separator, and a machine-readable header:
+
+    This is a ST line with a single <error>.
+                                  ^^^^^^^
+    ----------------------------------------------
+    Violation of Rule NF007 @ line 21, col 5:
+    identifier 'maxLen' must start with prefix 'temp'
+    Internal type reflected as INT
+    ______________________________________________
+
+The 'Internal type reflected as ...' context line is shown for findings on
+declarations whose declared type is known; it is omitted when no type applies
+(e.g. formatting issues). Parse problems are reported as one-line entries.
 
 Usage
 -----
@@ -38,20 +58,21 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
+# Rule IDs match the headings in ./namingConventions.md exactly.
 RULES = {
-    "SI005": ("error", "objects must be UpperCamelCase (NF005)"),
-    "SI006": ("error", "code elements must be lowerCamelCase (NF006)"),
-    "SI007": ("error", "prefix rules per NF007"),
-    "SI008": ("error", "constants must be UPPER_CASE (NF008)"),
-    "SI009": ("error", "illegal characters in identifier (NF009)"),
-    "SI010": ("warning", "identifier too long (NF010)"),
-    "SI012": ("error", "hex init width mismatch (NF012)"),
-    "SI014": ("warning", "formatting issue (NF014)"),
+    "NF005": ("error", "objects must be UpperCamelCase"),
+    "NF006": ("error", "code elements must be lowerCamelCase"),
+    "NF007": ("error", "prefix rules per declaration kind"),
+    "NF008": ("error", "constants must be UPPER_CASE"),
+    "NF009": ("error", "illegal characters in identifier"),
+    "NF010": ("warning", "identifier too long (recommendation)"),
+    "NF012": ("error", "hex init width mismatch"),
+    "NF014": ("warning", "formatting issue"),
 }
 
 # NF012: hex digit count per basic type
@@ -150,7 +171,9 @@ DECL_RE = re.compile(
 
 
 def parse_declarations(content: str):
-    """Parse 'name : TYPE [:= init];' chunks; yields (name, type, init, pos)."""
+    """Parse 'name : TYPE [:= init];' chunks; yields (name, type, init,
+    pos, init_pos). pos is the absolute position of the name, init_pos the
+    absolute position of the initialization expression (-1 if none)."""
     offset = 0
     for chunk in content.split(";"):
         start = offset
@@ -163,7 +186,14 @@ def parse_declarations(content: str):
         type_str, init = (rest[: assign.start()], rest[assign.end():]) \
             if assign else (rest, "")
         name = m.group("name")
-        yield name, type_str.strip(), init.strip(), start + chunk.find(name)
+        pos = start + chunk.find(name)
+        init_pos = -1
+        if assign:
+            rel = chunk.find(":=") + 2
+            while rel < len(chunk) and chunk[rel] in " \t\r\n":
+                rel += 1
+            init_pos = start + rel
+        yield name, type_str.strip(), init.strip(), pos, init_pos
 
 
 def parse_type(type_str: str):
@@ -267,38 +297,40 @@ def split_words(name: str):
     return words
 
 
-def check_upper_camel(name: str, line, add):
-    """SI005 (NF005): UpperCamelCase object identifier."""
+def check_upper_camel(name: str, pos: int, add):
+    """NF005: UpperCamelCase object identifier."""
     words = [w for w in name.split("_") if w]
     if not words or not all(w[0].isupper() for w in words):
-        add(line, "SI005", f"object '{name}' must be UpperCamelCase")
+        add(pos, len(name), "NF005", f"object '{name}' must be UpperCamelCase")
         return
     if name.count("_") > 3:
-        add(line, "SI005",
+        add(pos, len(name), "NF005",
             f"object '{name}' uses more than three underscores (sparingly)")
 
 
-def check_lower_camel(name: str, line, add):
-    """SI006 (NF006): lowerCamelCase code element, no separators."""
+def check_lower_camel(name: str, pos: int, add, type=None):
+    """NF006: lowerCamelCase code element, no separators."""
     if "_" in name:
-        add(line, "SI006",
-            f"identifier '{name}' contains '_' separators (not permitted)")
+        add(pos, len(name), "NF006",
+            f"identifier '{name}' contains '_' separators (not permitted)",
+            type=type)
     words = split_words(name)
     if not words:
         return
     if not words[0][0].islower():
-        add(line, "SI006",
-            f"identifier '{name}' must start with a lowercase letter")
+        add(pos, len(name), "NF006",
+            f"identifier '{name}' must start with a lowercase letter",
+            type=type)
     for w in words[1:]:
         if not w[0].isupper():
-            add(line, "SI006",
+            add(pos, len(name), "NF006",
                 f"identifier '{name}': word '{w}' must start with a capital "
-                f"letter")
+                f"letter", type=type)
             break
 
 
-def check_prefixed(name: str, prefixes, line, add):
-    """SI007 (NF007): name starts with one of the prefixes; the remaining
+def check_prefixed(name: str, prefixes, pos: int, add, type=None):
+    """NF007: name starts with one of the prefixes; the remaining
     word(s) are PascalCased (doc example: tempMaxLength)."""
     low = name.lower()
     matched = None
@@ -308,45 +340,49 @@ def check_prefixed(name: str, prefixes, line, add):
             break
     if matched is None:
         opts = " or ".join(f"'{p}'" for p in prefixes)
-        add(line, "SI007",
-            f"identifier '{name}' must start with prefix {opts}")
+        add(pos, len(name), "NF007",
+            f"identifier '{name}' must start with prefix {opts}", type=type)
         return
     rest = name[len(matched):]
     if not rest:
-        add(line, "SI007", f"identifier '{name}' is only the prefix")
+        add(pos, len(name), "NF007", f"identifier '{name}' is only the prefix",
+            type=type)
         return
     for w in split_words(rest):
         if not w[0].isupper():
-            add(line, "SI006",
+            add(pos, len(name), "NF006",
                 f"identifier '{name}': word '{w}' after prefix '{matched}' "
-                f"must start with a capital letter")
+                f"must start with a capital letter", type=type)
             break
 
 
-def check_length(name: str, line, add, opts):
+def check_length(name: str, pos: int, add, opts):
     if len(name) > opts.max_length:
-        add(line, "SI010",
-            f"identifier '{name}' is {len(name)} chars, exceeds NF010 limit "
+        add(pos, len(name), "NF010",
+            f"identifier '{name}' is {len(name)} chars, exceeds the limit "
             f"of {opts.max_length}")
 
 
 # ---------------------------------------------------------------------------
-# SI014 formatting checks (on masked lines: comments/strings are spaces)
+# NF014 formatting checks (on masked lines: comments/strings are spaces;
+# line_start is the absolute position of the line's first character)
 # ---------------------------------------------------------------------------
-def check_formatting(line: str, lineno: int, add):
+def check_formatting(line: str, line_start: int, add):
     # NF014-4: instruction must start on a new line after THEN/ELSE
     m = re.search(r"\b(THEN|ELSE)\b(.*)$", line)
     if m:
-        rest = m.group(2).strip()
-        if rest and not rest.startswith(";"):
-            add(lineno, "SI014",
+        rest = m.group(2)
+        stripped = rest.strip()
+        if stripped and not stripped.startswith(";"):
+            lead = len(rest) - len(rest.lstrip())
+            add(line_start + m.end(1) + lead, len(stripped), "NF014",
                 f"instruction after '{m.group(1)}' must start on a new line")
     # NF014-2: whitespace around logical operators
     for m in re.finditer(r"\b(AND|OR|XOR|MOD)\b", line):
         before = line[m.start() - 1] if m.start() else " "
         after = line[m.end()] if m.end() < len(line) else " "
         if before not in " \t" or after not in " \t":
-            add(lineno, "SI014",
+            add(line_start + m.start(), len(m.group(0)), "NF014",
                 f"operator '{m.group(1)}' needs whitespace around it")
     # NF014-2: whitespace around symbolic operators
     for m in re.finditer(r":=|<=|>=|<>|[=+\-*/<>]", line):
@@ -354,68 +390,97 @@ def check_formatting(line: str, lineno: int, add):
         after = line[m.end()] if m.end() < len(line) else " "
         if before in " \t(" or after in " \t)":
             continue
-        add(lineno, "SI014",
+        add(line_start + m.start(), len(m.group(0)), "NF014",
             f"operator '{m.group(0)}' needs whitespace around it")
 
 
-def check_charset(content: str, start: int, masked: str, add):
-    """SI009 (NF009): flag declaration runs with illegal characters."""
+def check_charset(content: str, start: int, add):
+    """NF009: flag declaration runs with illegal characters."""
     off = 0
     for src_line in content.splitlines():
         code = src_line.split(":=")[0]
-        if re.search(r"\bAT\b", code, re.IGNORECASE):
-            off += len(src_line) + 1
-            continue
-        for run in re.findall(r"\S+", code):
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", run):
-                continue
-            if any(c in "#-$" for c in run) and not run.startswith("%"):
-                add(line_of(masked, start + off), "SI009",
-                    f"illegal character(s) in '{run}' (NF009 charset)")
+        if not re.search(r"\bAT\b", code, re.IGNORECASE):
+            for m in re.finditer(r"\S+", code):
+                run = m.group(0)
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", run):
+                    continue
+                if any(c in "#-$" for c in run) and not run.startswith("%"):
+                    add(start + off + m.start(), len(run), "NF009",
+                        f"illegal character(s) in '{run}'")
         off += len(src_line) + 1
 
 
 # ---------------------------------------------------------------------------
 # Findings + linting
 # ---------------------------------------------------------------------------
+SEPARATOR = "-" * 46
+SEPARATOR_END = "_" * 46
+
+
 @dataclass
 class Finding:
     file: str
     line: int
+    col: int
+    length: int
     rule: str
     severity: str
     message: str
+    source: str = ""
+    context: list = field(default_factory=list)
 
     def to_text(self) -> str:
-        return f"{self.file}:{self.line}: [{self.rule}] {self.severity}: {self.message}"
+        """Standardized, AI-readable violation block."""
+        if self.rule == "PARSE":
+            return f"{self.file}: [PARSE] {self.message}"
+        caret = " " * (self.col - 1) + "^" * max(1, self.length)
+        lines = [
+            self.source,
+            caret,
+            SEPARATOR,
+            f"Violation of Rule {self.rule} @ line {self.line}, "
+            f"col {self.col}:",
+            self.message,
+            *self.context,
+            SEPARATOR_END,
+        ]
+        return "\n".join(lines)
 
 
 def lint_file(path: Path, opts) -> list:
     text = path.read_text(encoding="utf-8", errors="replace")
     masked = mask_text(text)
+    src_lines = text.splitlines()
     type_kinds, block_kinds = collect_context(masked)
     ranges = block_ranges(masked)
     findings = []
 
-    def add(line, rule, message):
-        findings.append(Finding(str(path), line, rule, RULES[rule][0], message))
+    def add(pos: int, length: int, rule: str, message: str, type=None):
+        line = line_of(masked, pos)
+        col = pos - masked.rfind("\n", 0, pos)  # rfind == -1 -> col = pos+1
+        source = src_lines[line - 1] if 1 <= line <= len(src_lines) else ""
+        context = [f"Internal type reflected as {type}"] if type else []
+        findings.append(Finding(str(path), line, col, length, rule,
+                                RULES[rule][0], message, source, context))
 
-    # --- SI014 formatting (whole file) -------------------------------------
+    # --- NF014 formatting (whole file) -------------------------------------
     if not opts.no_formatting:
-        for lineno, line in enumerate(masked.splitlines(), 1):
-            check_formatting(line, lineno, add)
+        line_start = 0
+        for line in masked.splitlines():
+            check_formatting(line, line_start, add)
+            line_start += len(line) + 1
 
     # --- TYPE declarations (PLC data types / structs) -----------------------
     for m in re.finditer(r"\bTYPE\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", masked):
         name = m.group(1)
-        line = line_of(masked, m.start())
-        check_length(name, line, add, opts)
+        pos = m.start(1)
+        check_length(name, pos, add, opts)
         end_m = re.compile(r"\bEND_TYPE\b", re.IGNORECASE).search(
             masked, m.end())
         body = masked[m.end(): end_m.start()] if end_m else ""
         if re.match(r"\s*STRUCT\b", body, re.IGNORECASE):
             # PLC data type declaration -> 'type' prefix (NF007)
-            check_prefixed(name, ("type",), line, add)
+            check_prefixed(name, ("type",), pos, add)
         # ENUM/ALIAS: no Siemens prefix rule documented (provisional gap)
 
     # --- block declarations (objects, NF005) --------------------------------
@@ -426,36 +491,40 @@ def lint_file(path: Path, opts) -> list:
         if not m.group(3):
             continue  # quoted name: cannot check
         name = m.group(3)
-        line = line_of(masked, m.start())
-        check_upper_camel(name, line, add)
-        check_length(name, line, add, opts)
+        pos = m.start(3)
+        check_upper_camel(name, pos, add)
+        check_length(name, pos, add, opts)
 
     # --- VAR sections --------------------------------------------------------
     for kind, start, content in extract_var_sections(masked):
-        check_charset(content, start, masked, add)
+        check_charset(content, start, add)
         block_kind = enclosing_block(start, ranges)
-        for name, type_str, init, pos in parse_declarations(content):
-            line = line_of(masked, start + pos)
-            check_length(name, line, add, opts)
+        for name, type_str, init, pos, init_pos in parse_declarations(content):
+            pos += start
+            if init_pos >= 0:
+                init_pos += start
+            check_length(name, pos, add, opts)
 
             ptype, targ = parse_type(type_str)
 
-            # SI012: hex initialization width
+            # NF012: hex initialization width
             if init and ptype in ("NAME", "ARRAY", "REFERENCE"):
                 hexm = re.search(r"16#([0-9A-Fa-f]+)", init)
                 width = HEX_WIDTH.get(targ.upper())
                 if hexm and width is not None \
                         and len(hexm.group(1)) != width:
-                    add(line, "SI012",
+                    hpos = init_pos + hexm.start() if init_pos >= 0 else pos
+                    add(hpos, len(hexm.group(0)), "NF012",
                         f"initialization '{hexm.group(0)}' of type "
                         f"'{type_str}' has {len(hexm.group(1))} hex digit(s), "
-                        f"expected {width}")
+                        f"expected {width}", type=type_str)
 
             if kind.endswith("CONSTANT"):
-                # SI008: constants UPPER_CASE
+                # NF008: constants UPPER_CASE
                 if not re.match(r"^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$", name):
-                    add(line, "SI008",
-                        f"constant '{name}' must be UPPER_CASE")
+                    add(pos, len(name), "NF008",
+                        f"constant '{name}' must be UPPER_CASE",
+                        type=type_str)
                 continue
 
             is_formal = kind in ("VAR_INPUT", "VAR_OUTPUT", "VAR_IN_OUT")
@@ -463,21 +532,23 @@ def lint_file(path: Path, opts) -> list:
                           in ("FUNCTION_BLOCK", "CLASS"))
 
             if kind == "VAR_TEMP":
-                check_prefixed(name, ("temp",), line, add)
+                check_prefixed(name, ("temp",), pos, add, type=type_str)
             elif is_instance and not is_formal:
                 if not name.lower().startswith("inst"):
-                    add(line, "SI007",
+                    add(pos, len(name), "NF007",
                         f"instance data '{name}' of type '{type_str}' must "
-                        f"start with prefix 'inst'/'Inst'")
+                        f"start with prefix 'inst'/'Inst'", type=type_str)
             elif kind == "VAR_STAT":
-                check_prefixed(name, ("stat", "ext"), line, add)
+                check_prefixed(name, ("stat", "ext"), pos, add,
+                               type=type_str)
             elif kind == "VAR" and block_kind in BLOCK_KEYWORDS \
                     and block_kind != "DATA_BLOCK":
                 # plain VAR inside a POU is static (TIA semantics)
-                check_prefixed(name, ("stat", "ext"), line, add)
+                check_prefixed(name, ("stat", "ext"), pos, add,
+                               type=type_str)
             else:
                 # formal parameters / globals: lowerCamelCase, no prefix
-                check_lower_camel(name, line, add)
+                check_lower_camel(name, pos, add, type=type_str)
 
     return findings
 
@@ -497,7 +568,7 @@ def main(argv=None):
     ap.add_argument("--max-length", type=int, default=24, metavar="N",
                     help="NF010 identifier length limit (default: 24)")
     ap.add_argument("--no-formatting", action="store_true",
-                    help="disable SI014 formatting checks")
+                    help="disable NF014 formatting checks")
     ap.add_argument("--list-rules", action="store_true")
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args(argv)
@@ -516,7 +587,7 @@ def main(argv=None):
         try:
             all_findings.extend(lint_file(p, args))
         except Exception as exc:  # never crash on a single bad file
-            errors.append(Finding(str(p), 0, "PARSE", "error", str(exc)))
+            errors.append(Finding(str(p), 0, 0, 0, "PARSE", "error", str(exc)))
 
     lines = []
     if args.json:

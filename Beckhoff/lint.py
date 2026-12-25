@@ -19,6 +19,23 @@ BCK002 warning identifiers contain '_' delimiters ("usually, no delimiters
 BCK003 error   in multi-word identifiers, the first letter of each word must
                be capitalized (CamelCase); single-word identifiers are free
 
+Output format
+-------------
+Each violation is printed as the offending source line, a caret underline at
+the error position, a separator, and a machine-readable header:
+
+    This is a ST line with a single <error>.
+                                  ^^^^^^^
+    ----------------------------------------------
+    Violation of Rule BCK001 @ line 8, col 5:
+    variable 'enable' of type 'BOOL' must start with prefix 'b'
+    Internal type reflected as BOOL
+    ______________________________________________
+
+The 'Internal type reflected as ...' context line is shown for findings on
+declarations whose declared type is known; it is omitted when no type applies.
+Parse problems are reported as one-line entries.
+
 Usage
 -----
     python3 Beckhoff/lint.py FILE [FILE...] [--log LOG] [--json] [-q]
@@ -31,10 +48,10 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 RULES = {
     "BCK001": ("error", "variables must start with their type prefix"),
@@ -240,16 +257,38 @@ def strip_type_prefix(name: str):
 # ---------------------------------------------------------------------------
 # Findings + linting
 # ---------------------------------------------------------------------------
+SEPARATOR = "-" * 46
+SEPARATOR_END = "_" * 46
+
+
 @dataclass
 class Finding:
     file: str
     line: int
+    col: int
+    length: int
     rule: str
     severity: str
     message: str
+    source: str = ""
+    context: list = field(default_factory=list)
 
     def to_text(self) -> str:
-        return f"{self.file}:{self.line}: [{self.rule}] {self.severity}: {self.message}"
+        """Standardized, AI-readable violation block."""
+        if self.rule == "PARSE":
+            return f"{self.file}: [PARSE] {self.message}"
+        caret = " " * (self.col - 1) + "^" * max(1, self.length)
+        lines = [
+            self.source,
+            caret,
+            SEPARATOR,
+            f"Violation of Rule {self.rule} @ line {self.line}, "
+            f"col {self.col}:",
+            self.message,
+            *self.context,
+            SEPARATOR_END,
+        ]
+        return "\n".join(lines)
 
 
 def expected_type_prefix(type_name, type_kinds, block_kinds):
@@ -268,33 +307,40 @@ def expected_type_prefix(type_name, type_kinds, block_kinds):
     return None
 
 
-def check_casing(name: str, line, add, opts):
+def check_casing(name: str, pos: int, add, opts, type=None):
     """BCK002 (underscores) + BCK003 (capitalized words) for one identifier."""
     if "_" in name and not opts.allow_underscores:
-        add(line, "BCK002", f"identifier '{name}' contains '_' delimiters")
+        add(pos, len(name), "BCK002",
+            f"identifier '{name}' contains '_' delimiters", type=type)
     remainder = strip_type_prefix(name)
     words = split_words(remainder)
     if len(words) > 1:
         for w in words:
             if not w[0].isupper():
-                add(line, "BCK003",
+                add(pos, len(name), "BCK003",
                     f"identifier '{name}': word '{w}' must start with a "
-                    f"capital letter")
+                    f"capital letter", type=type)
                 break
 
 
 def lint_file(path: Path, opts) -> list:
     text = path.read_text(encoding="utf-8", errors="replace")
     masked = mask_text(text)
+    src_lines = text.splitlines()
     type_kinds, block_kinds = collect_context(masked)
     findings = []
 
-    def add(line, rule, message):
-        findings.append(Finding(str(path), line, rule, RULES[rule][0], message))
+    def add(pos: int, length: int, rule: str, message: str, type=None):
+        line = line_of(masked, pos)
+        col = pos - masked.rfind("\n", 0, pos)  # rfind == -1 -> col = pos+1
+        source = src_lines[line - 1] if 1 <= line <= len(src_lines) else ""
+        context = [f"Internal type reflected as {type}"] if type else []
+        findings.append(Finding(str(path), line, col, length, rule,
+                                RULES[rule][0], message, source, context))
 
     for kind, start, content in extract_var_sections(masked):
         for name, type_str, _init, pos in parse_declarations(content):
-            line = line_of(masked, start + pos)
+            pos += start
             ptype, targ = parse_type(type_str)
 
             # BCK001 type prefix
@@ -308,21 +354,22 @@ def lint_file(path: Path, opts) -> list:
                 else:
                     exp = expected_type_prefix(targ, type_kinds, block_kinds)
                 if exp and not name.lower().startswith(exp.lower()):
-                    add(line, "BCK001",
+                    add(pos, len(name), "BCK001",
                         f"variable '{name}' of type '{type_str}' must start "
-                        f"with prefix '{exp}'")
+                        f"with prefix '{exp}'", type=type_str)
 
-            check_casing(name, line, add, opts)
+            check_casing(name, pos, add, opts, type=type_str)
 
     # block / type declarations: casing rules apply (no prefix required for
     # PROGRAM per the table)
     for m in re.finditer(
             r"\b(?:FUNCTION_BLOCK|PROGRAM|CLASS)\s+(?:\"([^\"]+)\"|"
             r"([A-Za-z_][A-Za-z0-9_]*))", masked, re.IGNORECASE):
-        check_casing(m.group(1) or m.group(2), line_of(masked, m.start()),
-                     add, opts)
+        name = m.group(1) or m.group(2)
+        npos = m.start(1) if m.group(1) else m.start(2)
+        check_casing(name, npos, add, opts)
     for m in re.finditer(r"\bTYPE\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", masked):
-        check_casing(m.group(1), line_of(masked, m.start()), add, opts)
+        check_casing(m.group(1), m.start(1), add, opts)
 
     return findings
 
@@ -358,7 +405,7 @@ def main(argv=None):
         try:
             all_findings.extend(lint_file(p, args))
         except Exception as exc:
-            errors.append(Finding(str(p), 0, "PARSE", "error", str(exc)))
+            errors.append(Finding(str(p), 0, 0, 0, "PARSE", "error", str(exc)))
 
     lines = []
     if args.json:

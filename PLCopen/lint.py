@@ -30,6 +30,23 @@ Note: namingConventions.md also asks for UPPER_SNAKE_CASE on user-defined
 types; that conflicts with the lowercase prefix table (ENUM -> e), so only
 the prefix table is enforced for type names.
 
+Output format
+-------------
+Each violation is printed as the offending source line, a caret underline at
+the error position, a separator, and a machine-readable header:
+
+    This is a ST line with a single <error>.
+                                  ^^^^^^^
+    ----------------------------------------------
+    Violation of Rule PLC004 @ line 11, col 5:
+    input 'enable' must start with prefix 'i'
+    Internal type reflected as BOOL
+    ______________________________________________
+
+The 'Internal type reflected as ...' context line is shown for findings on
+declarations whose declared type is known; it is omitted when no type applies.
+Parse problems are reported as one-line entries.
+
 Usage
 -----
     python3 PLCopen/lint.py FILE [FILE...] [--log LOG] [--json] [-q]
@@ -42,10 +59,10 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 RULES = {
     "PLC001": ("error", "constants must be UPPER_SNAKE_CASE"),
@@ -242,16 +259,38 @@ def collect_context(masked: str):
 # ---------------------------------------------------------------------------
 # Findings + linting
 # ---------------------------------------------------------------------------
+SEPARATOR = "-" * 46
+SEPARATOR_END = "_" * 46
+
+
 @dataclass
 class Finding:
     file: str
     line: int
+    col: int
+    length: int
     rule: str
     severity: str
     message: str
+    source: str = ""
+    context: list = field(default_factory=list)
 
     def to_text(self) -> str:
-        return f"{self.file}:{self.line}: [{self.rule}] {self.severity}: {self.message}"
+        """Standardized, AI-readable violation block."""
+        if self.rule == "PARSE":
+            return f"{self.file}: [PARSE] {self.message}"
+        caret = " " * (self.col - 1) + "^" * max(1, self.length)
+        lines = [
+            self.source,
+            caret,
+            SEPARATOR,
+            f"Violation of Rule {self.rule} @ line {self.line}, "
+            f"col {self.col}:",
+            self.message,
+            *self.context,
+            SEPARATOR_END,
+        ]
+        return "\n".join(lines)
 
 
 def expected_type_prefix(type_name, type_kinds, block_kinds):
@@ -274,40 +313,48 @@ def expected_type_prefix(type_name, type_kinds, block_kinds):
 def lint_file(path: Path, opts) -> list:
     text = path.read_text(encoding="utf-8", errors="replace")
     masked = mask_text(text)
+    src_lines = text.splitlines()
     type_kinds, block_kinds = collect_context(masked)
     findings = []
 
-    def add(line, rule, message):
-        findings.append(Finding(str(path), line, rule, RULES[rule][0], message))
+    def add(pos: int, length: int, rule: str, message: str, type=None):
+        line = line_of(masked, pos)
+        col = pos - masked.rfind("\n", 0, pos)  # rfind == -1 -> col = pos+1
+        source = src_lines[line - 1] if 1 <= line <= len(src_lines) else ""
+        context = [f"Internal type reflected as {type}"] if type else []
+        findings.append(Finding(str(path), line, col, length, rule,
+                                RULES[rule][0], message, source, context))
 
     for kind, start, content in extract_var_sections(masked):
         for name, type_str, _init, pos in parse_declarations(content):
-            line = line_of(masked, start + pos)
+            pos += start
             ptype, targ = parse_type(type_str)
 
             if kind == "VAR_CONSTANT":
                 # PLC001 constants
                 if not re.match(r"^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$", name):
-                    add(line, "PLC001",
-                        f"constant '{name}' must be UPPER_SNAKE_CASE")
+                    add(pos, len(name), "PLC001",
+                        f"constant '{name}' must be UPPER_SNAKE_CASE",
+                        type=type_str)
                 continue
 
             # PLC004 control prefixes (formal parameters)
             if kind in CONTROL_PREFIX and not opts.no_control_prefix:
                 cp = CONTROL_PREFIX[kind]
                 if not name.lower().startswith(cp):
-                    add(line, "PLC004",
+                    add(pos, len(name), "PLC004",
                         f"{'input' if kind == 'VAR_INPUT' else 'output'} "
-                        f"'{name}' must start with prefix '{cp}'")
+                        f"'{name}' must start with prefix '{cp}'",
+                        type=type_str)
                 continue  # control table governs formal parameters
 
             # PLC005 scope prefixes (temp/global)
             if kind in SCOPE_PREFIX and not opts.no_scope_prefix:
                 sp = SCOPE_PREFIX[kind]
                 if not name.lower().startswith(sp):
-                    add(line, "PLC005",
+                    add(pos, len(name), "PLC005",
                         f"{kind} variable '{name}' must start with "
-                        f"prefix '{sp}'")
+                        f"prefix '{sp}'", type=type_str)
                 continue  # scope table governs these sections
 
             # PLC002 type prefixes (everything else)
@@ -320,18 +367,19 @@ def lint_file(path: Path, opts) -> list:
             else:
                 exp = expected_type_prefix(targ, type_kinds, block_kinds)
             if exp and not name.lower().startswith(exp):
-                add(line, "PLC002",
+                add(pos, len(name), "PLC002",
                     f"variable '{name}' of type '{type_str}' must start "
-                    f"with prefix '{exp}'")
+                    f"with prefix '{exp}'", type=type_str)
 
     # PLC003 construct prefixes
     for m in re.finditer(
             r"\b(FUNCTION_BLOCK|PROGRAM)\s+(?:\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))",
             masked, re.IGNORECASE):
         name = m.group(2) or m.group(3)
+        npos = m.start(2) if m.group(2) else m.start(3)
         exp = TYPE_PREFIX[m.group(1).upper()]
         if not name.lower().startswith(exp):
-            add(line_of(masked, m.start()), "PLC003",
+            add(npos, len(name), "PLC003",
                 f"{m.group(1)} '{name}' must start with prefix '{exp}'")
     for m in re.finditer(r"\bTYPE\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", masked):
         name = m.group(1)
@@ -344,7 +392,7 @@ def lint_file(path: Path, opts) -> list:
         else:
             continue
         if not name.lower().startswith(exp):
-            add(line_of(masked, m.start()), "PLC003",
+            add(m.start(1), len(name), "PLC003",
                 f"type '{name}' must start with prefix '{exp}'")
 
     return findings
@@ -383,7 +431,7 @@ def main(argv=None):
         try:
             all_findings.extend(lint_file(p, args))
         except Exception as exc:  # never crash on a single bad file
-            errors.append(Finding(str(p), 0, "PARSE", "error", str(exc)))
+            errors.append(Finding(str(p), 0, 0, 0, "PARSE", "error", str(exc)))
 
     lines = []
     if args.json:
