@@ -5,9 +5,9 @@ plus per-vendor naming-convention linters.
 
 ## Start here
 
-Read [`The PLC-State-Machine.md`](./The%20PLC-State-Machine.md) — the main skill
-file. Its **Naming conventions** section links each vendor's rules document and,
-directly below it, the matching read-only linter.
+Read [`SKILL.md`](./SKILL.md) — the main skill file. Its **Naming conventions**
+section links each vendor's rules document and, directly below it, the matching
+read-only linter.
 
 ## Linters
 

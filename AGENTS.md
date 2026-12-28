@@ -42,13 +42,45 @@ Flags: `--list-rules`, `--log FILE`, `--json`, `-q` (plus vendor-specific ones).
 - **Siemens rules are provisional** and will be adjusted later; keep that linter
   modular and easy to edit.
 
+## Skill content gaps (consulting review, 2026-12-28)
+
+Found by role-playing a veteran PLC engineer consulting `SKILL.md` for their next
+state machine. None blocks linter work; each is a candidate `SKILL.md` addition.
+
+- **No implementation skeleton.** The diagram shows states/transitions, but the
+  skill has no canonical FB/ST skeleton (CASE vs IF chain, where transition guards
+  live, output consolidation at egress). Engineers must supply their own pattern.
+- **"Called asynchronously" is undefined** (Architectural considerations). In a
+  scan-cycle PLC this needs concrete meaning (every-scan at the I/O boundary vs
+  call-order execution); readers will guess.
+- **No fault-entry patterns.** Error is described (latch + ACK) but not how faults
+  are detected: per-state step timeouts, drive error codes, sensor plausibility.
+- **TON vs TOF choice unstated** for debouncing ("either"), and no snippet
+  distinguishing ungated debouncers (FB head) from state-coupled timers.
+- **Filters are formulas only** — no ST code, no first-call init
+  (`FILTERED_OUT := RAW_INPUT`), no DT source. OSCAT availability is assumed but
+  vendor-dependent (absent in TIA SCL).
+- **State-variable init contract unstated**: an enum defaults to its first
+  member; "starts in Undefined" is implied by the diagram only.
+- **No mode handling** (Auto/Manual/Semi-auto), no alarm-vs-error distinction, and
+  no note that an `Emergency` state is not a substitute for fail-safe E-stop.
+- **Multi-vendor naming policy unstated**: which house style wins when machines
+  span vendors.
+- Minor: `--json` / `-q` are documented in README but not SKILL.md; the Siemens
+  linter covers only 8/72 documented rules (README GAP analysis), so SKILL.md's
+  "check with the linter" over-promises for Siemens.
+
 ## Layout
 
 - `PLCopen/`, `Beckhoff/`, `Siemens/` — each holds `namingConventions.md` (rules
-  source of truth) + `lint.py`. `Siemens/` also carries reference PDFs.
-- `The PLC-State-Machine.md` — main skill file; links each vendor's doc + linter.
-- `dist/` — build/dist artifact dir, gitignored (`dist/.gitignore` = `*`); not
-  part of the linter workflow.
+  source of truth) + `lint.py`. `Siemens/` also carries reference PDFs **locally
+  only** (gitignored via `*.pdf`; a fresh clone will not have them).
+- `SKILL.md` — main skill file; links each vendor's doc + linter, and references
+  the state machine diagram.
+- `stateMachine.drawio` — UML sequence diagram (page 1) + generalized processing
+  state machine (page 2); referenced from `SKILL.md`.
+- `.debug/` — local scratch area for manual linter verification (e.g.
+  `bad_siemens.st`); gitignored, so no fixtures are committed.
 
 ## Environment
 
